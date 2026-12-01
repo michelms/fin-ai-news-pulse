@@ -5,63 +5,35 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 import re
+from zoneinfo import ZoneInfo
 
 import feedparser
 import httpx
 import yaml
 
-from src.ingestion.models import FeedSource, NewsArticle, RegionCode, TopicCode
+from src.ingestion.models import DayBucket, FeedSource, NewsArticle, RegionCode, TopicCode
 
 _TAG_RE = re.compile(r"<[^>]+>")
+SAO_PAULO_TZ = ZoneInfo("America/Sao_Paulo")
 
-TOPIC_KEYWORDS: dict[TopicCode, tuple[str, ...]] = {
-    "AI": (
-        "ai",
-        "artificial intelligence",
-        "inteligência artificial",
-        "llm",
-        "openai",
-        "anthropic",
-        "gemini",
-        "nvidia",
-        "gpu",
-        "machine learning",
-        "agent",
-    ),
-    "Economy": (
-        "selic",
-        "ipca",
-        "copom",
-        "bcb",
-        "banco central",
-        "fed",
-        "fomc",
-        "inflation",
-        "inflação",
-        "gdp",
-        "pib",
-        "fiscal",
-        "payroll",
-        "treasury",
-        "juros",
-    ),
-    "Finance": (
-        "ibovespa",
-        "b3",
-        "s&p 500",
-        "nasdaq",
-        "etf",
-        "ipo",
-        "earnings",
-        "balanço",
-        "dividend",
-        "dividendo",
-        "dólar",
-        "ptax",
-        "cvm",
-        "sec",
-    ),
-}
+AI_KEYWORDS: tuple[str, ...] = (
+    "ai",
+    "artificial intelligence",
+    "inteligência artificial",
+    "llm",
+    "openai",
+    "anthropic",
+    "gemini",
+    "nvidia",
+    "gpu",
+    "machine learning",
+    "agent",
+    "chatgpt",
+    "deepseek",
+    "copilot",
+    "semiconductor",
+    "data center",
+)
 
 
 def load_sources_config(
@@ -91,21 +63,38 @@ def _parse_pub_date(entry: dict) -> datetime:
     return datetime.now(timezone.utc)
 
 
+def resolve_day_bucket(
+    published_at: datetime, reference_now: datetime | None = None
+) -> DayBucket | None:
+    """Return 'Today', 'Yesterday', or '2 Days Ago' in São Paulo time, or None if older."""
+    now_sp = (reference_now or datetime.now(timezone.utc)).astimezone(SAO_PAULO_TZ)
+    pub_sp = (
+        published_at.replace(tzinfo=timezone.utc) if published_at.tzinfo is None else published_at
+    ).astimezone(SAO_PAULO_TZ)
+
+    delta_days = (now_sp.date() - pub_sp.date()).days
+    if delta_days <= 0:
+        return "Today"
+    if delta_days == 1:
+        return "Yesterday"
+    if delta_days == 2:
+        return "2 Days Ago"
+    return None
+
+
 def classify_topic(title: str, summary: str, fallback: TopicCode) -> TopicCode:
     blob = f"{title} {summary}".lower()
-    scores: dict[TopicCode, int] = {
-        topic: sum(1 for kw in kws if kw in blob)
-        for topic, kws in TOPIC_KEYWORDS.items()
-    }
-    best_topic, best_hits = max(scores.items(), key=lambda kv: kv[1])
-    return best_topic if best_hits > 0 else fallback
+    ai_hits = sum(1 for kw in AI_KEYWORDS if re.search(rf"\b{re.escape(kw)}\b", blob))
+    if ai_hits > 0:
+        return "AI"
+    return fallback if fallback == "AI" else "Economics and Finance"
 
 
 async def _fetch_single_feed(
     client: httpx.AsyncClient,
     source: FeedSource,
     region_weights: dict[RegionCode, float],
-    max_items: int = 15,
+    max_items: int = 20,
 ) -> list[NewsArticle]:
     try:
         resp = await client.get(source.url)
@@ -123,10 +112,14 @@ async def _fetch_single_feed(
         if not title or not link:
             continue
 
+        pub_dt = _parse_pub_date(entry)
+        bucket = resolve_day_bucket(pub_dt)
+        if bucket is None:
+            continue  # Strictly keep Today, Yesterday, and 2 Days Ago
+
         summary = _clean_html(entry.get("summary") or entry.get("description") or "")[:600]
         topic = classify_topic(title, summary, source.default_topic)
 
-        # Boost score when content matches target verticals and regional priority
         topic_boost = 1.15 if topic == "AI" or source.region == "BR" else 1.0
         score = round(region_mult * source.priority * topic_boost, 3)
 
@@ -138,8 +131,9 @@ async def _fetch_single_feed(
                 region=source.region,
                 topic=topic,
                 summary_raw=summary,
-                published_at=_parse_pub_date(entry),
+                published_at=pub_dt,
                 relevance_score=score,
+                day_bucket=bucket,
             )
         )
     return articles
@@ -147,16 +141,17 @@ async def _fetch_single_feed(
 
 async def ingest_all_feeds(
     config_path: Path | str = Path("config/sources.yaml"),
-    max_per_feed: int = 15,
+    max_per_feed: int = 20,
 ) -> list[NewsArticle]:
     region_weights, sources = load_sources_config(config_path)
-    headers = {"User-Agent": "FinAINewsPulse/0.1 (+https://github.com/michelms/fin-ai-news-pulse)"}
+    headers = {"User-Agent": "FinAINewsPulse/0.2 (+https://github.com/michelms/fin-ai-news-pulse)"}
 
     async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers=headers) as client:
         batches = await asyncio.gather(
             *[_fetch_single_feed(client, src, region_weights, max_per_feed) for src in sources]
         )
 
+    day_rank = {"Today": 0, "Yesterday": 1, "2 Days Ago": 2}
     seen_ids: set[str] = set()
     deduped: list[NewsArticle] = []
     for batch in batches:
@@ -165,12 +160,8 @@ async def ingest_all_feeds(
                 seen_ids.add(article.article_id)
                 deduped.append(article)
 
-    deduped.sort(key=lambda a: (a.relevance_score, a.published_at), reverse=True)
+    # Sort strictly: Today first -> Yesterday -> 2 Days Ago, then by relevance & timestamp
+    deduped.sort(
+        key=lambda a: (day_rank[a.day_bucket], -a.relevance_score, -a.published_at.timestamp())
+    )
     return deduped
-
-
-if __name__ == "__main__":
-    items = asyncio.run(ingest_all_feeds())
-    print(f"Fetched {len(items)} unique articles.")
-    for item in items[:10]:
-        print(f"[{item.region} | {item.topic} | {item.relevance_score}] {item.title} ({item.source_name})")

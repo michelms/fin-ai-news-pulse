@@ -1,3 +1,7 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -9,7 +13,7 @@ from src.api.main import app, get_db
 from src.ingestion.models import NewsArticle
 
 
-def test_enrich_and_query_feed() -> None:
+def _build_test_client() -> tuple[TestClient, sessionmaker]:
     engine = create_engine(
         "sqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -26,42 +30,131 @@ def test_enrich_and_query_feed() -> None:
             db.close()
 
     app.dependency_overrides[get_db] = override_get_db
+    return TestClient(app), TestingSession
 
-    sample = [
-        NewsArticle(
-            title="Copom sinaliza corte de juros e Ibovespa sobe com fluxo estrangeiro",
-            url="https://example.com/br/1",
-            source_name="InfoMoney",
-            region="BR",
-            topic="Economy",
-            summary_raw="Analistas projetam queda da Selic nos próximos meses.",
-            relevance_score=2.5,
-        ),
-        NewsArticle(
-            title="Nvidia expands AI data center chips for enterprise LLM inference",
-            url="https://example.com/us/1",
-            source_name="TechCrunch",
-            region="US",
-            topic="AI",
-            summary_raw="Demand for GPU clusters continues to surge.",
-            relevance_score=1.8,
-        ),
-    ]
 
-    db = TestingSession()
-    upsert_articles(db, enrich_articles(sample))
-    db.close()
+def test_feed_enforces_three_day_order_and_two_topics() -> None:
+    client, TestingSession = _build_test_client()
+    try:
+        now = datetime.now(timezone.utc)
+        sample = [
+            NewsArticle(
+                title="Notícia de 2 dias atrás sobre PIB",
+                url="https://example.com/br/2days",
+                source_name="InfoMoney",
+                region="BR",
+                topic="Economics and Finance",
+                published_at=now - timedelta(days=2),
+                relevance_score=2.6,
+                day_bucket="2 Days Ago",
+            ),
+            NewsArticle(
+                title="Copom sinaliza corte de juros e Ibovespa sobe hoje",
+                url="https://example.com/br/today",
+                source_name="InfoMoney",
+                region="BR",
+                topic="Economics and Finance",
+                summary_raw="Analistas projetam queda da Selic nos próximos meses.",
+                published_at=now - timedelta(hours=1),
+                relevance_score=2.5,
+                day_bucket="Today",
+            ),
+            NewsArticle(
+                title="Nvidia expands AI data center chips for LLM inference yesterday",
+                url="https://example.com/us/yesterday",
+                source_name="TechCrunch",
+                region="US",
+                topic="AI",
+                summary_raw="Demand for GPU clusters continues to surge.",
+                published_at=now - timedelta(days=1),
+                relevance_score=1.8,
+                day_bucket="Yesterday",
+            ),
+            NewsArticle(
+                title="Old story from 5 days ago that must be excluded",
+                url="https://example.com/us/old",
+                source_name="CNBC",
+                region="US",
+                topic="Economics and Finance",
+                published_at=now - timedelta(days=5),
+                relevance_score=3.0,
+                day_bucket="2 Days Ago",
+            ),
+        ]
 
-    client = TestClient(app)
-    res_br = client.get("/news/feed", params={"region": "BR"})
-    assert res_br.status_code == 200
-    data_br = res_br.json()
-    assert len(data_br) == 1
-    assert data_br[0]["sentiment"] == "Bullish"
-    assert "SELIC" in data_br[0]["entities"]
+        db = TestingSession()
+        upsert_articles(db, enrich_articles(sample))
+        db.close()
 
-    res_brief = client.get("/news/briefing")
-    assert res_brief.status_code == 200
-    assert res_brief.json()["total_articles"] == 2
+        res_all = client.get("/news/feed")
+        assert res_all.status_code == 200
+        items = res_all.json()
+        # Only Today, Yesterday, and 2 Days Ago are returned in exact day order
+        assert [item["day_bucket"] for item in items] == ["Today", "Yesterday", "2 Days Ago"]
+        assert items[0]["sentiment"] == "Bullish"
+        assert "SELIC" in items[0]["entities"]
 
-    app.dependency_overrides.clear()
+        res_ai = client.get("/news/feed", params={"topic": "AI"})
+        assert res_ai.status_code == 200
+        assert len(res_ai.json()) == 1
+        assert res_ai.json()[0]["topic"] == "AI"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_editorial_morning_call_closing_bell_and_feedback_loop() -> None:
+    client, TestingSession = _build_test_client()
+    try:
+        db = TestingSession()
+        sample = [
+            NewsArticle(
+                title="Selic e câmbio ditam ritmo do Ibovespa na abertura",
+                url="https://example.com/br/macro",
+                source_name="Brazil Journal",
+                region="BR",
+                topic="Economics and Finance",
+                summary_raw="Mercado acompanha curva de juros futuros e fluxo externo.",
+                relevance_score=2.6,
+            )
+        ]
+        upsert_articles(db, enrich_articles(sample))
+        db.close()
+
+        # 1. Submit authorial style feedback
+        fb_res = client.post(
+            "/editorial/feedback",
+            json={
+                "feedback_note": "Priorizar impacto na curva DI e manter parágrafos curtos.",
+                "edition_type": "Morning Call",
+            },
+        )
+        assert fb_res.status_code == 200
+
+        # 2. Generate Morning Call using stored feedback rule
+        gen_res = client.post("/editorial/generate", params={"edition_type": "Morning Call"})
+        assert gen_res.status_code == 200
+        draft = gen_res.json()
+        assert draft["edition_type"] == "Morning Call"
+        assert "Priorizar impacto na curva DI" in draft["feedback_rules"][0]
+
+        # 3. Edit post & attach additional feedback
+        edit_res = client.put(
+            "/editorial/edit",
+            json={
+                "edition_type": "Morning Call",
+                "edition_date": draft["edition_date"],
+                "headline": "Morning Call — Curva DI e Fluxo Gringo em Foco",
+                "body_markdown": "Texto editado pelo autor.",
+                "feedback_note": "Incluir sempre fechamento do dólar PTAX.",
+            },
+        )
+        assert edit_res.status_code == 200
+        assert edit_res.json()["headline"] == "Morning Call — Curva DI e Fluxo Gringo em Foco"
+        assert len(edit_res.json()["feedback_rules"]) == 2
+
+        # 4. Verify GET /editorial/latest returns the edited version
+        latest_res = client.get("/editorial/latest", params={"edition_type": "Morning Call"})
+        assert latest_res.status_code == 200
+        assert latest_res.json()["body_markdown"] == "Texto editado pelo autor."
+    finally:
+        app.dependency_overrides.clear()

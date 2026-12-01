@@ -7,7 +7,8 @@ from typing import Literal
 from pydantic import BaseModel, Field, computed_field
 
 RegionCode = Literal["BR", "US", "GLOBAL"]
-TopicCode = Literal["Economy", "AI", "Finance"]
+TopicCode = Literal["Economics and Finance", "AI"]
+DayBucket = Literal["Today", "Yesterday", "2 Days Ago"]
 
 
 class FeedSource(BaseModel):
@@ -27,6 +28,7 @@ class NewsArticle(BaseModel):
     summary_raw: str = ""
     published_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     relevance_score: float = 1.0
+    day_bucket: DayBucket = "Today"
 
     @computed_field
     @property
