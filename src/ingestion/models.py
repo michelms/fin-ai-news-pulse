@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import hashlib
+from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field, computed_field
@@ -26,7 +26,7 @@ class NewsArticle(BaseModel):
     region: RegionCode
     topic: TopicCode
     summary_raw: str = ""
-    published_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    published_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     relevance_score: float = 1.0
     day_bucket: DayBucket = "Today"
 

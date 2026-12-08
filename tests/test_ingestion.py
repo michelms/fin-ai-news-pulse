@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from src.ingestion.models import NewsArticle
 from src.ingestion.rss_fetcher import classify_topic, load_sources_config, resolve_day_bucket
@@ -28,7 +28,7 @@ def test_topic_classifier_maps_to_two_main_verticals() -> None:
 
 
 def test_resolve_day_bucket_enforces_three_day_window() -> None:
-    ref_now = datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc)  # 12:00 BRT
+    ref_now = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)  # 12:00 BRT
     assert resolve_day_bucket(ref_now - timedelta(hours=2), reference_now=ref_now) == "Today"
     assert resolve_day_bucket(ref_now - timedelta(days=1), reference_now=ref_now) == "Yesterday"
     assert resolve_day_bucket(ref_now - timedelta(days=2), reference_now=ref_now) == "2 Days Ago"

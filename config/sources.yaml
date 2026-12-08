@@ -41,6 +41,24 @@ feeds:
     default_topic: "Economics and Finance"
     priority: 1.2
 
+  - name: "InfoMoney - Geral"
+    url: "https://www.infomoney.com.br/feed/"
+    region: "BR"
+    default_topic: "Economics and Finance"
+    priority: 1.25
+
+  - name: "G1 Economia"
+    url: "https://g1.globo.com/rss/g1/economia/"
+    region: "BR"
+    default_topic: "Economics and Finance"
+    priority: 1.1
+
+  - name: "CanalTech"
+    url: "https://canaltech.com.br/rss/"
+    region: "BR"
+    default_topic: "AI"
+    priority: 1.15
+
   # --- UNITED STATES ---
   - name: "CNBC - Finance & Markets"
     url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664"

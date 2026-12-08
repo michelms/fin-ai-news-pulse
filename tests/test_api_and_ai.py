@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -11,6 +12,23 @@ from src.ai.analyzer import enrich_articles
 from src.api.database import Base, upsert_articles
 from src.api.main import app, get_db
 from src.ingestion.models import NewsArticle
+
+SAO_PAULO = ZoneInfo("America/Sao_Paulo")
+
+
+def _sp_midnight(days_ago: int) -> datetime:
+    """Midnight in Sao Paulo time, N days back.
+
+    The three-day window is defined in Sao Paulo time, so a fixture built as
+    "one hour ago" silently changes bucket when the suite runs just after
+    local midnight. Anchoring on Sao Paulo midnight keeps the test
+    deterministic whatever time it runs.
+    """
+    now_sp = datetime.now(SAO_PAULO)
+    target = (now_sp - timedelta(days=days_ago)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    return target.astimezone(UTC)
 
 
 def _build_test_client() -> tuple[TestClient, sessionmaker]:
@@ -36,7 +54,6 @@ def _build_test_client() -> tuple[TestClient, sessionmaker]:
 def test_feed_enforces_three_day_order_and_two_topics() -> None:
     client, TestingSession = _build_test_client()
     try:
-        now = datetime.now(timezone.utc)
         sample = [
             NewsArticle(
                 title="Notícia de 2 dias atrás sobre PIB",
@@ -44,7 +61,7 @@ def test_feed_enforces_three_day_order_and_two_topics() -> None:
                 source_name="InfoMoney",
                 region="BR",
                 topic="Economics and Finance",
-                published_at=now - timedelta(days=2),
+                published_at=_sp_midnight(2),
                 relevance_score=2.6,
                 day_bucket="2 Days Ago",
             ),
@@ -55,7 +72,7 @@ def test_feed_enforces_three_day_order_and_two_topics() -> None:
                 region="BR",
                 topic="Economics and Finance",
                 summary_raw="Analistas projetam queda da Selic nos próximos meses.",
-                published_at=now - timedelta(hours=1),
+                published_at=_sp_midnight(0),
                 relevance_score=2.5,
                 day_bucket="Today",
             ),
@@ -66,7 +83,7 @@ def test_feed_enforces_three_day_order_and_two_topics() -> None:
                 region="US",
                 topic="AI",
                 summary_raw="Demand for GPU clusters continues to surge.",
-                published_at=now - timedelta(days=1),
+                published_at=_sp_midnight(1),
                 relevance_score=1.8,
                 day_bucket="Yesterday",
             ),
@@ -76,7 +93,7 @@ def test_feed_enforces_three_day_order_and_two_topics() -> None:
                 source_name="CNBC",
                 region="US",
                 topic="Economics and Finance",
-                published_at=now - timedelta(days=5),
+                published_at=_sp_midnight(5),
                 relevance_score=3.0,
                 day_bucket="2 Days Ago",
             ),

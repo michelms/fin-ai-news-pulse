@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fin-AI News Pulse</title>
+<link rel="stylesheet" href="/pulse/static/styles.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>📡</text></svg>">
+</head>
+<body>
+<div class="shell">
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="mark">Fin-AI <em>News Pulse</em></span>
+      <span class="tag">Brasil · USA · Global</span>
+    </div>
+    <span class="spacer"></span>
+    <span class="pill" id="mood-pill">Mercado —</span>
+    <span class="pill" id="provider-pill">LLM —</span>
+    <span class="pill" id="clock-pill">—</span>
+    <button class="btn" id="refresh-btn">Atualizar</button>
+  </header>
+
+  <div class="board" id="board"></div>
+
+  <div class="grid">
+
+    <aside class="rail-left">
+      <div class="card">
+        <div class="section-label">Filtros</div>
+        <input class="search" id="search" type="search" placeholder="Selic, NVDA, Ibovespa…">
+        <div style="height:13px"></div>
+
+        <div class="filter-group">
+          <span class="glabel">Janela</span>
+          <div id="f-window"></div>
+        </div>
+        <div class="filter-group">
+          <span class="glabel">Tema</span>
+          <div id="f-theme"></div>
+        </div>
+        <div class="filter-group">
+          <span class="glabel">Região</span>
+          <div id="f-region"></div>
+        </div>
+        <div class="filter-group" style="margin-bottom:0">
+          <span class="glabel">Sentimento</span>
+          <div id="f-sentiment"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-label">Histórias confirmadas</div>
+        <div id="clusters"></div>
+      </div>
+    </aside>
+
+    <main>
+      <div id="hero"></div>
+      <div id="feed"></div>
+    </main>
+
+    <aside class="rail-right">
+      <div class="card">
+        <div class="section-label">Coluna</div>
+        <div style="display:flex;gap:6px;margin-bottom:11px">
+          <button class="btn" data-edition="Morning Call" id="btn-morning">Morning Call</button>
+          <button class="btn" data-edition="Closing Bell" id="btn-closing">Closing Bell</button>
+        </div>
+        <button class="btn primary" id="btn-generate" style="width:100%;justify-content:center;margin-bottom:11px">
+          Gerar coluna
+        </button>
+        <div class="column-body" id="column"></div>
+      </div>
+
+      <div class="card">
+        <div class="section-label">Temas em alta</div>
+        <div id="theme-heat"></div>
+      </div>
+    </aside>
+
+  </div>
+
+  <div class="footer">
+    <span>Fin-AI News Pulse · v1.0</span>
+    <span id="foot-stats">—</span>
+    <span>Fontes: InfoMoney · Brazil Journal · NeoFeed · Money Times · G1 · CanalTech · CNBC · TechCrunch · FT · MIT TR</span>
+  </div>
+
+</div>
+<script src="/pulse/static/app.js"></script>
+</body>
+</html>
