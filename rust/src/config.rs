@@ -1,5 +1,7 @@
 use chrono_tz::Tz;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+
+pub use crate::domain::models::{RegionCode, TopicCode};
 use std::{
     collections::BTreeMap,
     env, fmt, fs,
@@ -318,24 +320,6 @@ fn openai_base_url(value: Option<String>) -> Result<String, ConfigError> {
         });
     }
     Ok(normalized)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum RegionCode {
-    #[serde(rename = "BR")]
-    Br,
-    #[serde(rename = "US")]
-    Us,
-    #[serde(rename = "GLOBAL")]
-    Global,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TopicCode {
-    #[serde(rename = "Economics and Finance")]
-    EconomicsAndFinance,
-    #[serde(rename = "AI")]
-    Ai,
 }
 
 #[derive(Debug, Clone, Deserialize)]

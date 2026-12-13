@@ -12,7 +12,7 @@ pub enum AppError {
     #[error(transparent)]
     Config(#[from] ConfigError),
     #[error("database error: {0}")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] crate::db::DbError),
     #[error("upstream HTTP error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("I/O error: {0}")]
