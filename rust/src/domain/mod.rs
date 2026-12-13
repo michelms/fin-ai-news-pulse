@@ -1,2 +1,10 @@
+pub mod analyzer;
+pub mod clustering;
+pub mod entities;
 pub mod models;
+pub mod relevance;
+pub mod scoring;
+pub mod sentiment;
+pub mod text;
+pub mod themes;
 pub mod time;

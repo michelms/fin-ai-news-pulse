@@ -150,6 +150,10 @@ impl ArticleRow {
             .published_day_sp
             .filter(|day| !day.is_empty())
             .unwrap_or_else(|| published_day_sp(published_at));
+        let theme = self.theme.unwrap_or_else(|| "equities".to_owned());
+        let theme_label = crate::domain::themes::theme_for_key(&theme)
+            .label
+            .to_owned();
 
         Ok(EnrichedArticle {
             article_id: self.article_id,
@@ -170,7 +174,8 @@ impl ArticleRow {
                 .unwrap_or_else(|| published_at.timestamp()),
             published_day_sp: published_day,
             day_bucket: resolve_day_bucket(published_at, now_utc).unwrap_or(DayBucket::TwoDaysAgo),
-            theme: self.theme.unwrap_or_else(|| "equities".to_owned()),
+            theme,
+            theme_label,
             pulse_score: self.pulse_score.unwrap_or(0.0),
             impact_score: self.impact_score.unwrap_or(0.0),
             corroboration_count: self.corroboration_count.unwrap_or(1),
