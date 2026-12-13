@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
@@ -174,4 +176,109 @@ def test_editorial_morning_call_closing_bell_and_feedback_loop() -> None:
         assert latest_res.status_code == 200
         assert latest_res.json()["body_markdown"] == "Texto editado pelo autor."
     finally:
+        app.dependency_overrides.clear()
+
+
+# ------------------------------------------------------- HTTP method regressions
+ROOT_DIR = Path(__file__).resolve().parents[1]
+
+
+def test_frontend_api_helper_forwards_post_options() -> None:
+    """Regression for the 405s: `api()` used to drop its options argument.
+
+    Callers already passed `{method: "POST"}` for /editorial/generate and
+    /news/refresh, but `fetch(path)` ignored it, so both fired as GET and
+    FastAPI (POST-only routes) answered 405 Method Not Allowed.
+    """
+    js = (ROOT_DIR / "src" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "async function api(path, options" in js
+    assert "...options" in js  # forwarded into fetch(), not discarded
+    assert 'method: "POST"' in js
+    assert 'api("/news/refresh", { method: "POST" })' in js
+    assert '/editorial/generate?edition_type=' in js
+
+
+def test_frontend_post_generate_pattern_returns_200_not_405() -> None:
+    """The exact request shape app.js now sends must succeed for both editions."""
+    client, TestingSession = _build_test_client()
+    try:
+        db = TestingSession()
+        sample = [
+            NewsArticle(
+                title="Selic e câmbio ditam ritmo do Ibovespa na abertura",
+                url="https://example.com/br/macro2",
+                source_name="Brazil Journal",
+                region="BR",
+                topic="Economics and Finance",
+                summary_raw="Mercado acompanha curva de juros futuros e fluxo externo.",
+                relevance_score=2.6,
+            )
+        ]
+        upsert_articles(db, enrich_articles(sample))
+        db.close()
+
+        for edition in ("Morning Call", "Closing Bell"):
+            url = "/editorial/generate?edition_type=" + quote(edition)
+            res = client.post(url, headers={"Accept": "application/json"})
+            assert res.status_code == 200, res.text
+            assert res.json()["edition_type"] == edition
+
+        # POST stays canonical: generation saves an edition (and may call an
+        # LLM), so a plain GET must not silently trigger it.
+        legacy = client.get("/editorial/generate?edition_type=" + quote("Morning Call"))
+        assert legacy.status_code == 405
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_relative_openai_base_url_never_probes_app_and_health_stays_clean(
+    monkeypatch,
+) -> None:
+    """A relative/empty OPENAI_BASE_URL must not become a probe of this app.
+
+    Regression for repeated models-discovery 404 lines next to `GET /health`:
+    nothing may build OpenAI-compatible URLs from a relative base (which would
+    resolve against the FastAPI origin on :8000), and /health must report the
+    provider without any network probe.
+    """
+    from src.ai.llm import LLMClient, reset_client
+    from src.core.config import Settings
+
+    # Empty/unset base URL falls back to the real OpenAI endpoint, trailing
+    # slashes are normalised away.
+    monkeypatch.setenv("OPENAI_BASE_URL", "")
+    assert Settings().openai_base_url == "https://api.openai.com/v1"
+    monkeypatch.setenv("OPENAI_BASE_URL", "  https://api.openai.com/v1/  ")
+    assert Settings().openai_base_url == "https://api.openai.com/v1"
+
+    # A relative base is not an explicit external endpoint: the OpenAI
+    # provider is not selected and generation short-circuits with no HTTP.
+    monkeypatch.setenv("OPENAI_BASE_URL", "/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    assert LLMClient().provider == "none"
+    assert LLMClient().generate("hello") is None
+
+    # An explicit absolute external base (e.g. local Ollama) still selects it;
+    # construction alone performs no /models discovery request.
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:11434/v1")
+    assert LLMClient().provider == "openai"
+
+    # No client/UI code in the repo performs model discovery at all: no
+    # request-building call may embed a models path.
+    for rel in ("src/ai/llm.py", "src/core/config.py", "src/web/static/app.js"):
+        src_text = (ROOT_DIR / rel).read_text(encoding="utf-8")
+        assert "/models" not in src_text
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "/v1")
+    reset_client()
+    client, _TestingSession = _build_test_client()
+    try:
+        res = client.get("/health")
+        assert res.status_code == 200
+        assert res.json()["status"] == "ok"
+        assert res.json()["llm_provider"] == "none"
+    finally:
+        reset_client()
         app.dependency_overrides.clear()

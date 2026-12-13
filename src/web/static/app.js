@@ -44,8 +44,14 @@ function toast(msg) {
   setTimeout(() => el.remove(), 4200);
 }
 
-async function api(path) {
-  const res = await fetch(path);
+async function api(path, options = {}) {
+  // Forward caller options (method, headers, body): dropping them turned
+  // POST-only endpoints such as /editorial/generate and /news/refresh into
+  // GET requests, which FastAPI answered with 405 Method Not Allowed.
+  const res = await fetch(path, {
+    ...options,
+    headers: { Accept: "application/json", ...(options.headers || {}) },
+  });
   if (!res.ok) throw new Error("HTTP " + res.status);
   return res.json();
 }

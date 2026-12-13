@@ -10,10 +10,23 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 from src.core.config import SETTINGS
+
+
+def _is_absolute_http_url(url: str) -> bool:
+    """True only for an explicit external ``http(s)://host`` base URL.
+
+    A relative value (``""``, ``"/v1"``, ``"v1"``) must never be used to build
+    request URLs: it would resolve against the serving origin -- this FastAPI
+    app itself -- and surface as stray models-discovery 404s in its access
+    log instead of calls to the intended LLM provider.
+    """
+    parsed = urlparse(url or "")
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
 
 @dataclass
@@ -52,7 +65,11 @@ class LLMClient:
                     return
                 except Exception:
                     self._gemini_client = None
-            if requested in ("auto", "openai") and SETTINGS.openai_api_key:
+            if (
+                requested in ("auto", "openai")
+                and SETTINGS.openai_api_key
+                and _is_absolute_http_url(SETTINGS.openai_base_url)
+            ):
                 self._provider = "openai"
                 return
         self._provider = "none"
@@ -115,6 +132,13 @@ class LLMClient:
     def _generate_openai(
         self, prompt: str, system: str | None, temperature: float, max_tokens: int
     ) -> LLMResult | None:
+        # Re-check at call time (the env may have changed since construction):
+        # only ever POST to an explicit absolute OpenAI-compatible base URL,
+        # never to a relative path on this app's own origin.
+        base_url = SETTINGS.openai_base_url.rstrip("/")
+        if not _is_absolute_http_url(base_url):
+            return None
+        model = os.getenv("OPENAI_MODEL", "").strip() or "gpt-4o-mini"
         messages: list[dict[str, str]] = []
         if system:
             messages.append({"role": "system", "content": system})
@@ -123,13 +147,13 @@ class LLMClient:
         try:
             with httpx.Client(timeout=90.0) as client:
                 resp = client.post(
-                    f"{SETTINGS.openai_base_url.rstrip('/')}/chat/completions",
+                    f"{base_url}/chat/completions",
                     headers={
                         "Authorization": f"Bearer {SETTINGS.openai_api_key}",
                         "Content-Type": "application/json",
                     },
                     json={
-                        "model": os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+                        "model": model,
                         "messages": messages,
                         "temperature": temperature,
                         "max_tokens": max_tokens,
@@ -140,11 +164,7 @@ class LLMClient:
                 text = data["choices"][0]["message"]["content"].strip()
             if not text:
                 return None
-            return LLMResult(
-                text=text,
-                provider="openai",
-                model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-            )
+            return LLMResult(text=text, provider="openai", model=model)
         except Exception:
             return None
 

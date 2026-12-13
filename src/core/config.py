@@ -98,7 +98,12 @@ class Settings:
 
     @property
     def openai_base_url(self) -> str:
-        return os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip()
+        # An unset *or empty* OPENAI_BASE_URL means "use OpenAI": returning ""
+        # here would let callers build relative URLs such as "/chat/completions"
+        # (or a models-discovery path), which resolve against whatever origin
+        # is serving the page -- this FastAPI app on :8000.
+        raw = os.getenv("OPENAI_BASE_URL", "").strip().rstrip("/")
+        return raw or "https://api.openai.com/v1"
 
     @property
     def llm_provider(self) -> str:
