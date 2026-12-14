@@ -116,16 +116,7 @@ fn edition_value(raw: Option<&str>) -> Result<String, AppError> {
 // ---------------------------------------------------------------------------
 
 pub async fn health(State(state): State<AppState>) -> Result<Json<HealthResponse>, AppError> {
-    let articles = repo::query_feed(
-        &state.pool,
-        &FeedFilters {
-            limit: 1,
-            window_days: 0,
-            ..FeedFilters::default()
-        },
-        Utc::now(),
-    )
-    .await?;
+    let articles_cached = repo::count_articles(&state.pool).await?;
     let last_ingestion = repo::latest_ingestion_at(&state.pool)
         .await?
         .map(|value| value.to_rfc3339());
@@ -133,7 +124,7 @@ pub async fn health(State(state): State<AppState>) -> Result<Json<HealthResponse
         status: "ok",
         version: state.settings.app_version.clone(),
         llm_provider: state.llm.provider().as_str(),
-        articles_cached: articles.len(),
+        articles_cached: usize::try_from(articles_cached).unwrap_or(usize::MAX),
         market_enabled: state.settings.market_enabled,
         last_ingestion,
     }))

@@ -153,6 +153,11 @@ async fn feed_query_is_empty_when_no_articles_exist() {
         serde_json::from_str::<Value>(&body).expect("JSON"),
         json!([])
     );
+
+    let (status, body) = send(&app, Method::GET, "/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let health = serde_json::from_str::<Value>(&body).expect("health JSON");
+    assert_eq!(health["articles_cached"], 0);
 }
 
 #[tokio::test]
@@ -189,6 +194,11 @@ async fn feed_filters_sort_and_window_match_the_python_feed() {
     old.theme = "fiscal".to_owned();
 
     seed(&pool, &[today_high, today_low, yesterday, off_topic, old]).await;
+
+    let (status, body) = send(&app, Method::GET, "/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let health = serde_json::from_str::<Value>(&body).expect("health JSON");
+    assert_eq!(health["articles_cached"], 5);
 
     let (status, body) = send(&app, Method::GET, "/news/feed?limit=10", None).await;
     assert_eq!(status, StatusCode::OK);
