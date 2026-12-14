@@ -62,15 +62,17 @@
     </main>
 
     <aside class="rail-right">
-      <div class="card">
-        <div class="section-label">Coluna</div>
-        <div style="display:flex;gap:6px;margin-bottom:11px">
-          <button class="btn" data-edition="Morning Call" id="btn-morning">Morning Call</button>
-          <button class="btn" data-edition="Closing Bell" id="btn-closing">Closing Bell</button>
+      <div class="card editorial-card">
+        <div class="column-header">
+          <div class="section-label">Coluna</div>
+          <div style="display:flex;gap:6px;margin-bottom:11px">
+            <button class="btn" data-edition="Morning Call" id="btn-morning">Morning Call</button>
+            <button class="btn" data-edition="Closing Bell" id="btn-closing">Closing Bell</button>
+          </div>
+          <button class="btn primary" id="btn-generate" style="width:100%;justify-content:center;margin-bottom:11px">
+            Gerar coluna
+          </button>
         </div>
-        <button class="btn primary" id="btn-generate" style="width:100%;justify-content:center;margin-bottom:11px">
-          Gerar coluna
-        </button>
         <div class="column-body" id="column"></div>
       </div>
 
