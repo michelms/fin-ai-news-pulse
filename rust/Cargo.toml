@@ -26,6 +26,10 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 unicode-normalization = "0.1"
 
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+
 # Ingestion and retry dependencies are used by subsequent rewrite milestones.
 [lints.cargo]
 unused_dependencies = "allow"
