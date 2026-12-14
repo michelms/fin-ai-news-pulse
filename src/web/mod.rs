@@ -1,8 +1,7 @@
 //! Axum HTTP surface and static dashboard serving.
 //!
-//! Route paths, query parameters and JSON field names mirror the Python
-//! FastAPI application so the existing `src/web/static/` client keeps working
-//! unchanged.
+//! Route paths, query parameters and JSON field names mirror the original
+//! FastAPI contract so the existing `static/` client keeps working unchanged.
 
 pub mod dto;
 mod handlers;
@@ -25,7 +24,7 @@ use tower_http::{
 /// Resolve the shared, unmodified frontend directory from the repository root.
 #[must_use]
 pub fn static_dir(root_dir: &std::path::Path) -> PathBuf {
-    root_dir.join("src").join("web").join("static")
+    root_dir.join("static")
 }
 
 /// Build the complete API + static router.

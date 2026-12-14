@@ -231,8 +231,7 @@ impl Settings {
 }
 
 fn default_root_dir() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir.parent().unwrap_or(&manifest_dir).to_path_buf()
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
 fn optional_string<F>(lookup: &F, name: &str) -> Option<String>
@@ -476,7 +475,6 @@ mod tests {
     #[test]
     fn repository_sources_yaml_loads_with_region_weights() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
             .join("config")
             .join("sources.yaml");
         let sources = SourcesConfig::load(path).expect("repository sources YAML must load");

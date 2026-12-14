@@ -22,10 +22,7 @@ async fn test_app(market_enabled: bool) -> (Router, SqlitePool) {
         .await
         .expect("in-memory database must initialize");
     let mut settings = Settings::from_env().expect("settings must load");
-    settings.root_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("repository root")
-        .to_path_buf();
+    settings.root_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     settings.llm_provider = LlmProvider::None;
     settings.auto_ingest = false;
     settings.market_enabled = market_enabled;
