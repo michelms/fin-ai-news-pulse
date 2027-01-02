@@ -1,3 +1,8 @@
+[workspace]
+members = [".", "crates/core", "crates/worker"]
+default-members = [".", "crates/core", "crates/worker"]
+resolver = "3"
+
 [package]
 name = "fin-ai-news-pulse"
 version = "0.1.0"
@@ -13,6 +18,7 @@ chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
 feed-rs = "2"
+fin-ai-news-pulse-core = { path = "crates/core" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -38,3 +44,7 @@ unused_dependencies = "allow"
 lto = true
 codegen-units = 1
 strip = true
+
+# worker-build needs the custom sections that `strip = true` removes.
+[profile.release.package.fin-ai-news-pulse-worker]
+strip = false
