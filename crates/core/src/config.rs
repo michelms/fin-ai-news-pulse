@@ -125,7 +125,11 @@ impl Settings {
         Self::from_lookup(|name| env::var(name).ok())
     }
 
-    fn from_lookup<F>(lookup: F) -> Result<Self, ConfigError>
+    /// Build settings from an explicit lookup function.
+    ///
+    /// Native binaries pass process environment variables via [`Settings::from_env`];
+    /// the Cloudflare Worker passes Cloudflare `[vars]` and secrets instead.
+    pub fn from_lookup<F>(lookup: F) -> Result<Self, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -231,7 +235,19 @@ impl Settings {
 }
 
 fn default_root_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    // The core crate lives in `<repo>/crates/core`; native binaries and the
+    // repository `config/`, `data/` and `static/` directories are rooted at the
+    // workspace parent.
+    let is_core_crate = manifest.file_name().is_some_and(|name| name == "core")
+        && manifest
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "crates");
+    if is_core_crate && let Some(root) = manifest.parent().and_then(Path::parent) {
+        return root.to_path_buf();
+    }
+    manifest
 }
 
 fn optional_string<F>(lookup: &F, name: &str) -> Option<String>
@@ -367,6 +383,18 @@ impl SourcesConfig {
         Ok(config)
     }
 
+    /// Parse and validate source configuration from an in-memory YAML string.
+    ///
+    /// Used by the Cloudflare Worker, which embeds `config/sources.yaml` at
+    /// compile time because the edge runtime has no filesystem.
+    pub fn from_yaml_str(yaml: &str) -> Result<Self, ConfigError> {
+        let config: Self = serde_yaml::from_str(yaml).map_err(|source| {
+            ConfigError::InvalidSources(format!("failed to parse YAML: {source}"))
+        })?;
+        config.validate()?;
+        Ok(config)
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         if self.feeds.is_empty() {
             return Err(ConfigError::InvalidSources(
@@ -474,10 +502,12 @@ mod tests {
 
     #[test]
     fn repository_sources_yaml_loads_with_region_weights() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("config")
-            .join("sources.yaml");
+        let path = default_root_dir().join("config").join("sources.yaml");
         let sources = SourcesConfig::load(path).expect("repository sources YAML must load");
+
+        let embedded = SourcesConfig::from_yaml_str(include_str!("../../../config/sources.yaml"))
+            .expect("embedded sources YAML must load");
+        assert_eq!(embedded.feeds.len(), sources.feeds.len());
 
         assert_eq!(sources.feeds.len(), 13);
         assert_eq!(

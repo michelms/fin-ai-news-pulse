@@ -1,4 +1,2 @@
 pub mod editorial;
-pub mod llm;
-pub mod renderers;
-pub mod style_memory;
+pub use fin_ai_news_pulse_core::ai::{llm, renderers, style_memory};

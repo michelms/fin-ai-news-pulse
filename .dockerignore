@@ -1,0 +1,8 @@
+target
+build
+crates/worker/build
+.git
+.wrangler
+data
+.env
+.env.*

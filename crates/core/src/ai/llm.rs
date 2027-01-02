@@ -163,7 +163,17 @@ impl LlmError {
     pub fn is_transient(&self) -> bool {
         match self {
             Self::Transport(error) => {
-                error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    error.is_timeout()
+                        || error.is_connect()
+                        || error.is_request()
+                        || error.is_body()
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    error.is_timeout() || error.is_request() || error.is_body()
+                }
             }
             Self::HttpStatus { status, .. } => {
                 *status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()

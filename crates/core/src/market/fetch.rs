@@ -18,7 +18,11 @@ pub async fn fetch_quotes(settings: &Settings) -> Vec<Quote> {
         return Vec::new();
     }
 
-    let client = match Client::builder().timeout(settings.market_timeout).build() {
+    let builder = Client::builder();
+    // The browser Fetch client used on wasm32-unknown-unknown has no request timeout knob.
+    #[cfg(not(target_arch = "wasm32"))]
+    let builder = builder.timeout(settings.market_timeout);
+    let client = match builder.build() {
         Ok(client) => client,
         Err(_) => return Vec::new(),
     };
