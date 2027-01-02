@@ -587,8 +587,6 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "fin-ai-news-pulse-core",
- "futures-util",
- "reqwest",
  "serde",
  "serde_json",
  "worker",

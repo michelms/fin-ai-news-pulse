@@ -13,3 +13,5 @@ data/cache/
 # Local environment overrides
 .env
 .env.*
+.dev.vars
+.dev.vars.*

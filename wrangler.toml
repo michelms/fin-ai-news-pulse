@@ -1,13 +1,16 @@
 name = "fin-ai-news-pulse"
 main = "build/worker/shim.mjs"
 compatibility_date = "2026-01-01"
+workers_dev = true
+preview_urls = false
 
 # Worker crate lives under crates/worker. worker-build writes to
 # crates/worker/../../build = ./build, matching `main` above.
 [build]
 command = "cd crates/worker && worker-build --release --out-dir ../../build"
 
-# Non-secret runtime configuration. The Gemini key must be set with:
+# Non-secret runtime configuration. Secrets must be set with:
+#   wrangler secret put SYNC_TOKEN
 #   wrangler secret put GEMINI_API_KEY
 [vars]
 LLM_PROVIDER = "gemini"
@@ -21,11 +24,5 @@ run_worker_first = true
 [[d1_databases]]
 binding = "DB"
 database_name = "fin-ai-news-pulse"
-# Replace after `wrangler d1 create fin-ai-news-pulse`.
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "a4071616-8c54-44e2-8596-77d19aaf6e65"
 migrations_dir = "migrations"
-
-# 09:00 UTC = 06:00 America/Sao_Paulo -> ingest + Morning Call
-# 20:00 UTC = 17:00 America/Sao_Paulo -> ingest + Closing Bell
-[triggers]
-crons = ["0 9,20 * * *"]

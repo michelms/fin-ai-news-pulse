@@ -1,10 +1,13 @@
-//! Thin Cloudflare Worker entrypoint for Fin-AI News Pulse.
+//! Cloudflare Worker entrypoint for Fin-AI News Pulse.
 //!
-//! Heavy work (RSS ingestion, enrichment, market snapshot refresh and
-//! Morning Call / Closing Bell generation) runs from the cron trigger. HTTP
-//! reads only query D1 and serve the existing static dashboard through the
-//! `ASSETS` binding so they stay inside the Workers HTTP CPU budget.
+//! Heavy ingestion, enrichment and editorial generation run in the native CLI
+//! (driven by GitHub Actions) and are pushed into D1 through the authenticated
+//! `POST /internal/sync` endpoint. HTTP reads and editorial admin endpoints use
+//! D1 directly; the static dashboard is served through the `ASSETS` binding so
+//! requests stay inside the Workers HTTP CPU budget.
 
+mod auth;
+mod editorial;
 mod jobs;
 mod store;
 
@@ -15,15 +18,19 @@ use fin_ai_news_pulse_core::{
     ai::editorial::{EditionType, EditorialSection},
     domain::{
         clustering::cluster_articles,
-        models::{EditorialPost, EnrichedArticle, RegionCode},
+        models::{
+            EditorialPost, EditorialPostDraft, EditorialStyleRule, EnrichedArticle, RegionCode,
+        },
         themes::summarize_themes,
     },
     dto::{
-        BriefingResponse, ClusterMemberView, ClusterView, ClustersResponse, EditorialListItem,
-        EditorialListResponse, EditorialResponse, EditorialVersionItem, EditorialVersionsResponse,
-        HealthResponse, ThemesResponse,
+        BriefingResponse, ClusterMemberView, ClusterView, ClustersResponse, CreateStyleRuleRequest,
+        DeleteRuleResponse, EditorialEditRequest, EditorialListItem, EditorialListResponse,
+        EditorialResponse, EditorialVersionItem, EditorialVersionsResponse, FeedbackCreateRequest,
+        FeedbackResponse, HealthResponse, StyleRuleItem, StyleRulesResponse, ThemesResponse,
     },
     market::{ASSETS, MarketBoard, Quote},
+    sync::SyncPayload,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -161,8 +168,9 @@ fn editorial_response(
 async fn active_rules(db: &D1Database, edition_type: &str) -> Result<(Vec<String>, Vec<String>)> {
     let mut explicit = store::list_editorial_feedback(db, 25).await?;
     explicit.reverse();
-    let mut learned = store::list_style_rules(db, Some(edition_type), 20).await?;
-    learned.reverse();
+    let mut learned_records = store::list_style_rules(db, Some(edition_type), 20).await?;
+    learned_records.reverse();
+    let learned: Vec<String> = learned_records.into_iter().map(|rule| rule.rule).collect();
     Ok((explicit, learned))
 }
 
@@ -456,6 +464,142 @@ async fn editorial_versions_handler(env: &Env, params: &Params, post_id: i64) ->
     json_response(&EditorialVersionsResponse { versions: items }, 200)
 }
 
+fn style_rule_item(rule: EditorialStyleRule) -> StyleRuleItem {
+    StyleRuleItem {
+        id: rule.id,
+        rule: rule.rule,
+        edition_type: rule.edition_type,
+        source: rule.source,
+        created_at: rule.created_at.to_rfc3339(),
+    }
+}
+
+async fn internal_sync_handler(req: &mut Request, env: &Env) -> Result<Response> {
+    let expected = jobs::env_value(env, "SYNC_TOKEN");
+    let authorization = req.headers().get("Authorization")?;
+    if let Err(error) = auth::authorize_sync(authorization.as_deref(), expected.as_deref()) {
+        return json_error(error.code(), error.message(), error.status_code());
+    }
+    let payload = match req.json::<SyncPayload>().await {
+        Ok(payload) => payload,
+        Err(_) => return json_error("bad_request", "invalid sync payload", 400),
+    };
+    let db = env.d1("DB")?;
+    let response = store::apply_sync(&db, &payload).await?;
+    json_response(&response, 200)
+}
+
+async fn edit_editorial_handler(req: &mut Request, env: &Env) -> Result<Response> {
+    let payload = match req.json::<EditorialEditRequest>().await {
+        Ok(payload) => payload,
+        Err(_) => return json_error("bad_request", "invalid JSON body", 400),
+    };
+    let edition = match editorial::parse_edit_edition(&payload.edition_type) {
+        Ok(edition) => edition,
+        Err(message) => return json_error("bad_request", &message, 400),
+    };
+    let db = env.d1("DB")?;
+    let now = Utc::now();
+
+    let previous = store::get_latest_editorial_post(&db, edition.as_str()).await?;
+    let previous_body = previous
+        .as_ref()
+        .map(|post| post.body_markdown.as_str())
+        .filter(|body| !body.is_empty());
+    let plan = editorial::plan_edit(edition, previous_body, &payload);
+
+    for rule in &plan.learned_rules {
+        store::add_style_rule(&db, rule, edition.as_str(), "learned", now).await?;
+    }
+    if let Some(note) = &plan.feedback_note {
+        store::add_editorial_feedback(&db, note, edition.as_str(), now).await?;
+    }
+
+    let draft = EditorialPostDraft {
+        edition_type: edition.as_str().to_owned(),
+        edition_date: payload.edition_date,
+        headline: payload.headline,
+        body_markdown: payload.body_markdown,
+        provider: "author".to_owned(),
+        quality: Vec::new(),
+        market_snapshot: json!({}),
+    };
+    let saved = store::save_editorial_post(&db, &draft, now).await?;
+    let (explicit, learned) = active_rules(&db, edition.as_str()).await?;
+    json_response(
+        &editorial_response(
+            &saved,
+            &explicit,
+            &learned,
+            Vec::new(),
+            json!({}),
+            Vec::new(),
+        ),
+        200,
+    )
+}
+
+async fn submit_feedback_handler(req: &mut Request, env: &Env) -> Result<Response> {
+    let payload = match req.json::<FeedbackCreateRequest>().await {
+        Ok(payload) => payload,
+        Err(_) => return json_error("bad_request", "invalid JSON body", 400),
+    };
+    let db = env.d1("DB")?;
+    let (edition_type, note) = editorial::feedback_target(&payload);
+    let record = store::add_editorial_feedback(&db, &note, &edition_type, Utc::now()).await?;
+    json_response(
+        &FeedbackResponse {
+            status: "saved",
+            feedback_note: record.feedback_note,
+        },
+        200,
+    )
+}
+
+async fn list_rules_handler(env: &Env, params: &Params) -> Result<Response> {
+    let db = env.d1("DB")?;
+    let edition_type = optional_param(params, "edition_type").unwrap_or("ALL");
+    let rules = store::list_style_rules(&db, Some(edition_type), 50).await?;
+    let items = rules.into_iter().map(style_rule_item).collect();
+    json_response(&StyleRulesResponse { rules: items }, 200)
+}
+
+async fn create_rule_handler(req: &mut Request, env: &Env) -> Result<Response> {
+    let payload = match req.json::<CreateStyleRuleRequest>().await {
+        Ok(payload) => payload,
+        Err(_) => return json_error("bad_request", "invalid JSON body", 400),
+    };
+    let rule = payload.rule.trim().to_owned();
+    if rule.is_empty() {
+        return json_error("bad_request", "rule must not be empty", 400);
+    }
+    let edition_type = match payload.edition_type.trim() {
+        "" => "ALL".to_owned(),
+        value => value.to_owned(),
+    };
+    let source = match payload.source.trim() {
+        "" => "learned".to_owned(),
+        value => value.to_owned(),
+    };
+    let db = env.d1("DB")?;
+    let record = store::add_style_rule(&db, &rule, &edition_type, &source, Utc::now()).await?;
+    json_response(&style_rule_item(record), 201)
+}
+
+async fn delete_rule_handler(env: &Env, rule_id: i64) -> Result<Response> {
+    let db = env.d1("DB")?;
+    if !store::deactivate_style_rule(&db, rule_id).await? {
+        return json_error("not_found", "Rule not found.", 404);
+    }
+    json_response(
+        &DeleteRuleResponse {
+            status: "deactivated",
+            id: rule_id,
+        },
+        200,
+    )
+}
+
 async fn export_editorial_handler(env: &Env, params: &Params) -> Result<Response> {
     let edition = match parse_edition(optional_param(params, "edition_type")) {
         Ok(edition) => edition.as_str(),
@@ -483,7 +627,7 @@ async fn generate_editorial_handler(env: &Env, params: &Params) -> Result<Respon
     json_response(&response, 200)
 }
 
-async fn handle(req: Request, env: Env) -> Result<Response> {
+async fn handle(mut req: Request, env: Env) -> Result<Response> {
     let method = req.method();
     let path = req.path();
     let params = query_params(&req)?;
@@ -518,12 +662,17 @@ async fn handle(req: Request, env: Env) -> Result<Response> {
         (Method::Get, "/market/board") => market_handler(&env).await,
         (Method::Get, "/editorial/latest") => latest_editorial_handler(&env, &params).await,
         (Method::Get, "/editorial/list") => list_editorial_handler(&env, &params).await,
+        (Method::Put, "/editorial/edit") => edit_editorial_handler(&mut req, &env).await,
+        (Method::Post, "/editorial/feedback") => submit_feedback_handler(&mut req, &env).await,
+        (Method::Get, "/editorial/rules") => list_rules_handler(&env, &params).await,
+        (Method::Post, "/editorial/rules") => create_rule_handler(&mut req, &env).await,
         (Method::Get, "/export/editorial.md") => export_editorial_handler(&env, &params).await,
         (Method::Post, "/editorial/generate") => generate_editorial_handler(&env, &params).await,
+        (Method::Post, "/internal/sync") => internal_sync_handler(&mut req, &env).await,
         (Method::Post, "/news/refresh") => json_response(
             &json!({
                 "status": "accepted",
-                "message": "RSS ingestion and editorial generation run on the cron trigger (0 9,20 * * * UTC).",
+                "message": "RSS ingestion and editorial generation run in the native CLI and POST /internal/sync from GitHub Actions.",
                 "fetched": 0,
                 "newly_inserted": 0,
                 "healthy_feeds": 0,
@@ -539,6 +688,13 @@ async fn handle(req: Request, env: Env) -> Result<Response> {
                 Err(_) => json_error("bad_request", "post_id must be an integer", 400),
             }
         }
+        (Method::Delete, path) if path.starts_with("/editorial/rules/") => {
+            let raw_id = &path["/editorial/rules/".len()..];
+            match raw_id.parse::<i64>() {
+                Ok(rule_id) => delete_rule_handler(&env, rule_id).await,
+                Err(_) => json_error("bad_request", "rule_id must be an integer", 400),
+            }
+        }
         _ => json_error("not_found", "Not Found.", 404),
     }
 }
@@ -552,11 +708,4 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             json_error("internal_error", "internal server error", 500)
         }
     }
-}
-
-#[event(scheduled)]
-async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
-    worker::console_log!("cron trigger {} fired", event.cron());
-    let now = Utc::now();
-    jobs::run_scheduled(&env, now).await;
 }

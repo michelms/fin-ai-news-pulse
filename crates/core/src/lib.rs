@@ -4,3 +4,4 @@ pub mod domain;
 pub mod dto;
 pub mod ingestion;
 pub mod market;
+pub mod sync;

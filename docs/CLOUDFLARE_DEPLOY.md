@@ -4,9 +4,31 @@ The workspace has three crates:
 
 | Crate | Role | Target |
 | --- | --- | --- |
-| `crates/core` (`fin-ai-news-pulse-core`) | Pure config parsing, intelligence domain, RSS parsing, editorial engine, LLM client, market models/fetch. | Native **and** `wasm32-unknown-unknown` |
-| root (`fin-ai-news-pulse`) | CLI and Axum server backed by SQLx/SQLite (`src/db`, `src/web`, `src/ingestion/fetcher.rs`). | Native only |
-| `crates/worker` (`fin-ai-news-pulse-worker`) | Thin Cloudflare Worker using `worker` + D1 + `ASSETS` + cron triggers. | `wasm32-unknown-unknown` |
+| `crates/core` (`fin-ai-news-pulse-core`) | Pure config parsing, intelligence domain, RSS parsing, editorial engine, LLM client, market models/fetch, shared sync wire types and DTOs. | Native **and** `wasm32-unknown-unknown` |
+| root (`fin-ai-news-pulse`) | CLI and Axum server backed by SQLx/SQLite, plus the `sync` command that runs native ingestion/enrichment/editorial generation and pushes a compact payload to the Worker. | Native only |
+| `crates/worker` (`fin-ai-news-pulse-worker`) | Cloudflare Worker using `worker` + D1 + `ASSETS`; serves the complete API for `/pulse` and future Flutter Android clients. | `wasm32-unknown-unknown` |
+
+## Runtime architecture
+
+- **GitHub Actions** (`.github/workflows/sync-worker.yml`) owns the schedule
+  (`0 9,20 * * *` UTC) and manual dispatch (`auto`, `morning-call`,
+  `closing-bell`, `none`). It builds the native Rust CLI and runs:
+  `fin-ai-news-pulse sync --url "$FIN_AI_WORKER_URL" --edition ... --token-env SYNC_TOKEN`.
+- **Native CLI** performs RSS ingestion, enrichment, clustering, live market
+  snapshot fetch and optional editorial generation locally, then POSTs the
+  compact `SyncPayload` (shared types in `crates/core/src/sync.rs`) to
+  `POST /internal/sync`.
+- **Worker** verifies `Authorization: Bearer <SYNC_TOKEN>` with a constant-time
+  comparison (401 when missing/invalid, 503 when the `SYNC_TOKEN` secret is
+  unset) and applies articles, clusters, market snapshot, ingestion run metadata
+  and editorial posts to D1 using batched statements. Generated editorial posts
+  are archived/versioned the same way as the native server.
+- **D1** replaces local file SQLite at the edge. The Worker also implements the
+  remaining editorial routes (`PUT /editorial/edit`, `POST /editorial/feedback`,
+  `GET/POST /editorial/rules`, `DELETE /editorial/rules/{id}`) and serves the
+  dashboard and assets through the `ASSETS` binding. No Worker cron trigger is
+  configured, so Workers Free HTTP read requests stay within the 10 ms CPU
+  limit and ingestion has no 50-subrequest wasm cron cap.
 
 ## wasm32-unknown-unknown dependency audit
 
@@ -40,39 +62,32 @@ the root library:
 | `axum 0.8` (default) + `tower-http` (`fs`, `trace`, `cors`) | ❌ Native server | Serving requires a Tokio `TcpListener`/Tokio net; `tower-http` filesystem serving uses native filesystem IO. The Worker serves `static/` through the `ASSETS` binding instead. |
 | `clap`, `anyhow`, `tracing-subscriber` | Native CLI | Not required at the edge. |
 
-Because the full native Axum binary cannot target `wasm32-unknown-unknown`, this
-repository also includes a native fallback: the multi-stage `Dockerfile` and
-`render.yaml` at the repository root deploy the complete Axum + SQLite server on
-Render (or any container host). The Worker is the thin edge runtime: it runs
-ingestion/enrichment/editorial generation in the cron handler and serves the
-static dashboard plus read APIs backed by D1.
-
-## Worker bindings and triggers
+## Worker bindings and configuration
 
 `wrangler.toml` configures:
 
 - `main = "build/worker/shim.mjs"` with `[build] command = "cd crates/worker && worker-build --release --out-dir ../../build"`.
+- `workers_dev = true`, `preview_urls = false`.
 - `[assets]` (`directory = "./static"`, `binding = "ASSETS"`, `run_worker_first = true`):
   `/` and `/pulse` serve `index.html`, `/pulse/static/*` serves the existing
   `app.js`/`styles.css` through the `ASSETS` binding.
-- `[[d1_databases]]` with `binding = "DB"`, `database_name = "fin-ai-news-pulse"` and
-  `migrations_dir = "migrations"` replacing local file SQLite on Cloudflare.
-- `[triggers] crons = ["0 9,20 * * *"]`: 09:00 UTC (~06:00 America/Sao_Paulo)
-  ingests feeds, refreshes the market snapshot and generates **Morning Call**;
-  20:00 UTC (~17:00 America/Sao_Paulo) does the same and generates **Closing Bell**.
-  Keeping ingestion/editorial CPU work in cron avoids the 10 ms HTTP CPU limit
-  on read requests.
-- `[vars]` only contains non-secret configuration. `GEMINI_API_KEY` is never
-  committed; set it with `wrangler secret put GEMINI_API_KEY`. If the secret is
-  absent, the scheduled job logs a warning and uses the deterministic offline
-  editorial renderer.
+- `[[d1_databases]]` with `binding = "DB"`, `database_name = "fin-ai-news-pulse"`,
+  the configured `database_id`, and `migrations_dir = "migrations"` replacing
+  local file SQLite on Cloudflare.
+- `[vars]` only contains non-secret configuration (`LLM_PROVIDER`, `LLM_MODEL`).
+  Secrets are never hardcoded: set `SYNC_TOKEN` and `GEMINI_API_KEY` with
+  `wrangler secret put ...`.
+- No `[triggers]` section: scheduled ingestion/editorial generation is owned by
+  GitHub Actions instead of a Workers cron trigger.
 
 Supported Worker endpoints: `GET /health`, `/news/feed`, `/news/clusters`,
 `/news/themes`, `/news/briefing`, `/market/board`, `/editorial/latest`,
-`/editorial/list`, `/editorial/versions/{id}`, `/export/editorial.md`;
-`POST /editorial/generate`; `POST /news/refresh` returns `202` because ingestion
-is owned by the cron trigger. Editorial feedback/style-rule mutations remain on
-the native Axum server (Render fallback) for full API parity.
+`/editorial/list`, `/editorial/versions/{id}`, `/editorial/rules`,
+`/export/editorial.md`; `POST /editorial/generate`, `/editorial/feedback`,
+`/editorial/rules`; `PUT /editorial/edit`; `DELETE /editorial/rules/{id}`;
+`POST /internal/sync` (bearer-authenticated native sync endpoint);
+`POST /news/refresh` returns `202` because ingestion is owned by the GitHub
+Actions sync pipeline.
 
 ## Prerequisites
 
@@ -83,7 +98,10 @@ npm install -g wrangler      # or use `npx wrangler` for every command below
 wrangler login
 ```
 
-## 1. Create the D1 database
+## 1. Create or reuse the D1 database
+
+`wrangler.toml` already carries the D1 `database_id`. To recreate a database
+from scratch:
 
 ```bash
 wrangler d1 create fin-ai-news-pulse
@@ -116,73 +134,116 @@ wrangler d1 execute fin-ai-news-pulse --remote \
   --command "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
 ```
 
-## 3. Set secrets
+## 3. Set Worker secrets
 
 ```bash
+wrangler secret put SYNC_TOKEN
 wrangler secret put GEMINI_API_KEY
 ```
 
-Paste the API key when prompted. Verify with:
+Paste each value when prompted (`GEMINI_API_KEY` is optional; when it is absent
+the Worker logs a warning and uses the deterministic offline editorial
+renderer). `SYNC_TOKEN` is required for `POST /internal/sync`; the same token
+must be stored in GitHub Actions as `FIN_AI_SYNC_TOKEN`. Verify with:
 
 ```bash
 wrangler secret list
 ```
 
-No secrets are stored in `wrangler.toml` or source control. `LLM_PROVIDER = "gemini"`
-is already set in `[vars]`; if you want offline-only generation, change it to
-`none` or leave `GEMINI_API_KEY` unset (the Worker falls back to the deterministic
-renderer). OpenAI-compatible providers can be configured with
-`wrangler secret put OPENAI_API_KEY` plus `LLM_PROVIDER = "openai"` and
-`OPENAI_BASE_URL` as non-secret vars.
+No secrets are stored in `wrangler.toml` or source control.
 
-## 4. Deploy
+## 4. Deploy the Worker
 
 ```bash
 wrangler deploy
 ```
 
 The `[build]` command compiles the Worker crate for
-`wasm32-unknown-unknown` and writes `build/worker/shim.mjs` (verified locally with
-`worker-build --release`). Wrangler uploads the Worker, static assets and the
-cron trigger together.
+`wasm32-unknown-unknown` and writes `build/worker/shim.mjs`. Wrangler uploads
+the Worker, static assets and D1/ASSETS bindings together.
 
-Useful follow-ups:
+Useful follow-ups (export the Worker base URL from your shell/secret manager):
 
 ```bash
 wrangler tail
-curl https://fin-ai-news-pulse.<your-subdomain>.workers.dev/health
-curl https://fin-ai-news-pulse.<your-subdomain>.workers.dev/pulse
+curl "$FIN_AI_WORKER_URL/health"
+curl "$FIN_AI_WORKER_URL/pulse"
 ```
 
-## 5. Local development
+## 5. Configure GitHub Actions secrets
+
+The scheduled workflow `.github/workflows/sync-worker.yml` needs repository
+secrets (never commit their values):
+
+```bash
+gh secret set FIN_AI_WORKER_URL --body "https://<your-worker-host>"
+gh secret set FIN_AI_SYNC_TOKEN --body "$SYNC_TOKEN"
+gh secret set GEMINI_API_KEY --body "$GEMINI_API_KEY"   # optional
+```
+
+- `FIN_AI_WORKER_URL`: base URL of the deployed Worker.
+- `FIN_AI_SYNC_TOKEN`: must equal the Worker `SYNC_TOKEN` secret.
+- `GEMINI_API_KEY`: optional; when present the workflow sets
+  `LLM_PROVIDER=gemini`, otherwise `none`.
+
+The workflow runs on `schedule: ["0 9,20 * * *"]` UTC and
+`workflow_dispatch` with an optional `edition` input
+(`auto` / `morning-call` / `closing-bell` / `none`). At 09:00 UTC `auto`
+generates Morning Call; at 20:00 UTC it generates Closing Bell. It builds the
+native CLI with Cargo caching, runs native ingestion/enrichment/clustering/live
+market fetch/editorial generation, and POSTs the result to `/internal/sync`,
+keeping heavy work off the Worker CPU budget.
+
+## 6. Run sync manually
+
+Export `FIN_AI_WORKER_URL` and `SYNC_TOKEN` from your shell or secret manager
+first. Dry-run prints payload counts without POSTing and does not require the
+token:
+
+```bash
+cargo run --release -- sync \
+  --url "$FIN_AI_WORKER_URL" \
+  --edition auto \
+  --token-env SYNC_TOKEN \
+  --dry-run
+
+cargo run --release -- sync \
+  --url "$FIN_AI_WORKER_URL" \
+  --edition auto \
+  --token-env SYNC_TOKEN
+```
+
+HTTP errors (401/503/5xx) exit non-zero with the upstream status and body.
+
+## 7. Local development
+
+Add a local `.dev.vars` file (gitignored) containing `SYNC_TOKEN=<local-token>`
+for `wrangler dev`, then:
 
 ```bash
 wrangler d1 migrations apply fin-ai-news-pulse --local
 wrangler dev
 ```
 
-To exercise the cron handler locally while `wrangler dev` is running (Wrangler 4):
+In another shell, sync a payload into the local Worker (use the same local
+`SYNC_TOKEN`):
 
 ```bash
-curl "http://127.0.0.1:8787/cdn-cgi/local/scheduled"
+SYNC_TOKEN="$SYNC_TOKEN" cargo run --release -- sync \
+  --url http://127.0.0.1:8787 \
+  --edition none \
+  --token-env SYNC_TOKEN
 ```
 
-This runs the same ingestion, market snapshot refresh and Morning Call /
-Closing Bell generation path as the deployed cron trigger.
-
-To run a full manual cycle once without waiting for cron, call the generation
-endpoint after seeding via `wrangler dev`:
-
-```bash
-curl -X POST "http://localhost:8787/editorial/generate?edition_type=Morning%20Call&use_market=false"
-```
+`POST /editorial/generate?edition_type=Morning%20Call&use_market=false` still
+works on the Worker for on-demand generation from D1 data.
 
 ## Native Axum fallback (Docker + Render)
 
 Because `tokio/full`, `sqlx/sqlite` and `axum` cannot build for
-`wasm32-unknown-unknown`, use the included `Dockerfile` when you need the full
-native API (SQLite file DB, editorial edit/feedback/rules endpoints, live market
-refresh in the HTTP server).
+`wasm32-unknown-unknown`, the repository also includes a native fallback for
+deployments that need local SQLite file storage instead of D1: the multi-stage
+`Dockerfile` and `render.yaml` at the repository root.
 
 ### Docker
 

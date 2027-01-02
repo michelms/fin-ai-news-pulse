@@ -7,13 +7,15 @@ use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use fin_ai_news_pulse_core::{
     domain::{
         models::{
-            EditorialPost, EditorialPostDraft, EditorialPostVersion, EnrichedArticle, RegionCode,
-            SentimentLabel, StoryCluster, TopicCode,
+            EditorialFeedback, EditorialPost, EditorialPostDraft, EditorialPostVersion,
+            EditorialStyleRule, EnrichedArticle, RegionCode, SentimentLabel, StoryCluster,
+            TopicCode,
         },
         themes::theme_for_key,
         time::{DayBucket, published_day_sp, resolve_day_bucket, window_days_sp},
     },
     market::Quote,
+    sync::{SyncIngestionRun, SyncMarketSnapshot, SyncPayload, SyncResponse},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use worker::{D1Database, D1PreparedStatement, D1Result, Result, wasm_bindgen::JsValue};
@@ -350,102 +352,211 @@ pub async fn query_feed(
     Ok(articles)
 }
 
-pub async fn upsert_articles(db: &D1Database, articles: &[EnrichedArticle]) -> Result<u64> {
-    let mut inserted = 0_u64;
-    for article in articles {
-        let values = vec![
-            js(&article.article_id)?,
-            js(&article.title)?,
-            js(&article.url)?,
-            js(&article.source_name)?,
-            js(&article.region.as_str())?,
-            js(&article.topic.as_str())?,
-            js(&article.summary_raw)?,
-            js(&article.executive_summary)?,
-            js(&article.sentiment.as_str())?,
-            js(&article.sentiment_score)?,
-            js(&serde_json::to_string(&article.entities)?)?,
-            js(&article.relevance_score)?,
-            js(&format_utc(article.published_at))?,
-            js(&article.published_at.timestamp())?,
-            js(&published_day_sp(article.published_at))?,
-            js(&article.theme)?,
-            js(&article.pulse_score)?,
-            js(&article.impact_score)?,
-            js(&article.corroboration_count)?,
-            js(&article.cluster_id)?,
-            js(&article.sentiment_confidence)?,
-            js(&article.read_minutes)?,
-            js(&article.source_tier)?,
-            js(&serde_json::to_string(&article.keywords)?)?,
-            js(&serde_json::to_string(&article.score_reasons)?)?,
-            js(&article.bullet_summary)?,
-            js(&article.market_relevance)?,
-            js(&article.on_topic)?,
-            js(&article.relevance_reason)?,
-        ];
-        let result = statement(
-            db,
-            r#"
-            INSERT INTO articles (
-                article_id, title, url, source_name, region, topic, summary_raw,
-                executive_summary, sentiment, sentiment_score, entities_json,
-                relevance_score, published_at, published_epoch, published_day_sp,
-                theme, pulse_score, impact_score, corroboration_count, cluster_id,
-                sentiment_confidence, read_minutes, source_tier, keywords_json,
-                score_reasons_json, bullet_summary, market_relevance, on_topic,
-                relevance_reason
-            ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?
-            )
-            ON CONFLICT(article_id) DO NOTHING
-            "#,
-            &values,
-        )?
-        .run()
-        .await?;
-        ensure_success(&result)?;
-        inserted += rows_changed(&result);
-    }
-    Ok(inserted)
+fn prepare_article_statement(
+    db: &D1Database,
+    article: &EnrichedArticle,
+) -> Result<D1PreparedStatement> {
+    let values = vec![
+        js(&article.article_id)?,
+        js(&article.title)?,
+        js(&article.url)?,
+        js(&article.source_name)?,
+        js(&article.region.as_str())?,
+        js(&article.topic.as_str())?,
+        js(&article.summary_raw)?,
+        js(&article.executive_summary)?,
+        js(&article.sentiment.as_str())?,
+        js(&article.sentiment_score)?,
+        js(&serde_json::to_string(&article.entities)?)?,
+        js(&article.relevance_score)?,
+        js(&format_utc(article.published_at))?,
+        js(&article.published_at.timestamp())?,
+        js(&published_day_sp(article.published_at))?,
+        js(&article.theme)?,
+        js(&article.pulse_score)?,
+        js(&article.impact_score)?,
+        js(&article.corroboration_count)?,
+        js(&article.cluster_id)?,
+        js(&article.sentiment_confidence)?,
+        js(&article.read_minutes)?,
+        js(&article.source_tier)?,
+        js(&serde_json::to_string(&article.keywords)?)?,
+        js(&serde_json::to_string(&article.score_reasons)?)?,
+        js(&article.bullet_summary)?,
+        js(&article.market_relevance)?,
+        js(&article.on_topic)?,
+        js(&article.relevance_reason)?,
+    ];
+    statement(
+        db,
+        r#"
+        INSERT INTO articles (
+            article_id, title, url, source_name, region, topic, summary_raw,
+            executive_summary, sentiment, sentiment_score, entities_json,
+            relevance_score, published_at, published_epoch, published_day_sp,
+            theme, pulse_score, impact_score, corroboration_count, cluster_id,
+            sentiment_confidence, read_minutes, source_tier, keywords_json,
+            score_reasons_json, bullet_summary, market_relevance, on_topic,
+            relevance_reason
+        ) VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?
+        )
+        ON CONFLICT(article_id) DO UPDATE SET
+            title = excluded.title,
+            url = excluded.url,
+            source_name = excluded.source_name,
+            region = excluded.region,
+            topic = excluded.topic,
+            summary_raw = excluded.summary_raw,
+            executive_summary = excluded.executive_summary,
+            sentiment = excluded.sentiment,
+            sentiment_score = excluded.sentiment_score,
+            entities_json = excluded.entities_json,
+            relevance_score = excluded.relevance_score,
+            published_at = excluded.published_at,
+            published_epoch = excluded.published_epoch,
+            published_day_sp = excluded.published_day_sp,
+            theme = excluded.theme,
+            pulse_score = excluded.pulse_score,
+            impact_score = excluded.impact_score,
+            corroboration_count = excluded.corroboration_count,
+            cluster_id = excluded.cluster_id,
+            sentiment_confidence = excluded.sentiment_confidence,
+            read_minutes = excluded.read_minutes,
+            source_tier = excluded.source_tier,
+            keywords_json = excluded.keywords_json,
+            score_reasons_json = excluded.score_reasons_json,
+            bullet_summary = excluded.bullet_summary,
+            market_relevance = excluded.market_relevance,
+            on_topic = excluded.on_topic,
+            relevance_reason = excluded.relevance_reason
+        "#,
+        &values,
+    )
 }
 
-pub async fn upsert_story_clusters(db: &D1Database, clusters: &[StoryCluster]) -> Result<u64> {
-    let mut affected = 0_u64;
-    for cluster in clusters {
-        let values = vec![
-            js(&cluster.cluster_id)?,
-            js(&cluster.lead_article_id)?,
-            js(&cluster.theme)?,
-            js(&cluster.source_count)?,
-            js(&serde_json::to_string(&cluster.entity_symbols)?)?,
-            js(&cluster.avg_sentiment.as_str())?,
-            js(&format_utc(cluster.updated_at))?,
-        ];
-        let result = statement(
-            db,
-            r#"
-            INSERT INTO story_clusters (
-                cluster_id, lead_article_id, theme, source_count,
-                entity_symbols, avg_sentiment, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(cluster_id) DO UPDATE SET
-                lead_article_id = excluded.lead_article_id,
-                theme = excluded.theme,
-                source_count = excluded.source_count,
-                entity_symbols = excluded.entity_symbols,
-                avg_sentiment = excluded.avg_sentiment,
-                updated_at = excluded.updated_at
-            "#,
-            &values,
-        )?
-        .run()
-        .await?;
-        ensure_success(&result)?;
-        affected += rows_changed(&result);
+fn prepare_cluster_statement(
+    db: &D1Database,
+    cluster: &StoryCluster,
+) -> Result<D1PreparedStatement> {
+    let values = vec![
+        js(&cluster.cluster_id)?,
+        js(&cluster.lead_article_id)?,
+        js(&cluster.theme)?,
+        js(&cluster.source_count)?,
+        js(&serde_json::to_string(&cluster.entity_symbols)?)?,
+        js(&cluster.avg_sentiment.as_str())?,
+        js(&format_utc(cluster.updated_at))?,
+    ];
+    statement(
+        db,
+        r#"
+        INSERT INTO story_clusters (
+            cluster_id, lead_article_id, theme, source_count,
+            entity_symbols, avg_sentiment, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(cluster_id) DO UPDATE SET
+            lead_article_id = excluded.lead_article_id,
+            theme = excluded.theme,
+            source_count = excluded.source_count,
+            entity_symbols = excluded.entity_symbols,
+            avg_sentiment = excluded.avg_sentiment,
+            updated_at = excluded.updated_at
+        "#,
+        &values,
+    )
+}
+
+fn prepare_ingestion_run_statement(
+    db: &D1Database,
+    run: &SyncIngestionRun,
+) -> Result<D1PreparedStatement> {
+    let detail: String = run.detail.chars().take(1000).collect();
+    let values = vec![
+        js(&format_utc(run.started_at))?,
+        js(&format_utc(run.finished_at))?,
+        js(&run.fetched)?,
+        js(&run.inserted)?,
+        js(&run.status)?,
+        js(&detail)?,
+        js(&run.items_in_window)?,
+        js(&run.items_dropped_age)?,
+        js(&run.items_dropped_relevance)?,
+    ];
+    statement(
+        db,
+        r#"
+        INSERT INTO ingestion_runs (
+            started_at, finished_at, fetched, inserted, status, detail,
+            items_in_window, items_dropped_age, items_dropped_relevance
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "#,
+        &values,
+    )
+}
+
+fn prepare_market_snapshot_statement(
+    db: &D1Database,
+    snapshot: &SyncMarketSnapshot,
+) -> Result<D1PreparedStatement> {
+    let values = vec![
+        js(&format_utc(snapshot.captured_at))?,
+        js(&serde_json::to_string(&snapshot.payload)?)?,
+    ];
+    statement(
+        db,
+        "INSERT INTO market_snapshots (captured_at, payload_json) VALUES (?, ?)",
+        &values,
+    )
+}
+
+/// Apply one CLI sync payload using a single batched D1 call for articles,
+/// clusters, the ingestion run record and the latest market snapshot.
+pub async fn apply_sync(db: &D1Database, payload: &SyncPayload) -> Result<SyncResponse> {
+    let mut statements = Vec::with_capacity(
+        payload.articles.len()
+            + payload.story_clusters.len()
+            + payload.market_snapshot.iter().count()
+            + 1,
+    );
+    let article_count = payload.articles.len();
+    for article in &payload.articles {
+        statements.push(prepare_article_statement(db, article)?);
     }
-    Ok(affected)
+    let cluster_count = payload.story_clusters.len();
+    for cluster in &payload.story_clusters {
+        statements.push(prepare_cluster_statement(db, cluster)?);
+    }
+    if let Some(snapshot) = &payload.market_snapshot {
+        statements.push(prepare_market_snapshot_statement(db, snapshot)?);
+    }
+    statements.push(prepare_ingestion_run_statement(db, &payload.ingestion_run)?);
+
+    let results = db.batch(statements).await?;
+    for result in &results {
+        ensure_success(result)?;
+    }
+    let articles_upserted = results.iter().take(article_count).map(rows_changed).sum();
+    let clusters_upserted = results
+        .iter()
+        .skip(article_count)
+        .take(cluster_count)
+        .map(rows_changed)
+        .sum();
+
+    let mut editorials_upserted = 0_u64;
+    for draft in &payload.editorial_posts {
+        save_editorial_post(db, draft, payload.generated_at).await?;
+        editorials_upserted += 1;
+    }
+
+    Ok(SyncResponse {
+        ok: true,
+        articles_upserted,
+        clusters_upserted,
+        editorials_upserted,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -468,70 +579,6 @@ pub async fn latest_ingestion_at(db: &D1Database) -> Result<Option<DateTime<Utc>
     row.and_then(|row| row.finished_at)
         .map(|value| parse_utc(&value))
         .transpose()
-}
-
-pub async fn start_ingestion_run(db: &D1Database, started_at: DateTime<Utc>) -> Result<i64> {
-    let values = vec![js(&format_utc(started_at))?];
-    let result = statement(
-        db,
-        r#"
-        INSERT INTO ingestion_runs (
-            started_at, finished_at, fetched, inserted, status, detail,
-            items_in_window, items_dropped_age, items_dropped_relevance
-        ) VALUES (?, NULL, 0, 0, 'running', '', 0, 0, 0)
-        "#,
-        &values,
-    )?
-    .run()
-    .await?;
-    ensure_success(&result)?;
-    result
-        .meta()?
-        .and_then(|meta| meta.last_row_id)
-        .ok_or_else(|| worker::Error::from("ingestion run insert returned no row id".to_owned()))
-}
-
-pub struct IngestionCompletion<'a> {
-    pub finished_at: DateTime<Utc>,
-    pub fetched: i64,
-    pub inserted: i64,
-    pub status: &'a str,
-    pub detail: &'a str,
-    pub items_in_window: i64,
-    pub items_dropped_age: i64,
-    pub items_dropped_relevance: i64,
-}
-
-pub async fn finish_ingestion_run(
-    db: &D1Database,
-    run_id: i64,
-    completion: &IngestionCompletion<'_>,
-) -> Result<()> {
-    let detail: String = completion.detail.chars().take(1000).collect();
-    let values = vec![
-        js(&format_utc(completion.finished_at))?,
-        js(&completion.fetched)?,
-        js(&completion.inserted)?,
-        js(&completion.status)?,
-        js(&detail)?,
-        js(&completion.items_in_window)?,
-        js(&completion.items_dropped_age)?,
-        js(&completion.items_dropped_relevance)?,
-        js(&run_id)?,
-    ];
-    let result = statement(
-        db,
-        r#"
-        UPDATE ingestion_runs
-        SET finished_at = ?, fetched = ?, inserted = ?, status = ?, detail = ?,
-            items_in_window = ?, items_dropped_age = ?, items_dropped_relevance = ?
-        WHERE id = ?
-        "#,
-        &values,
-    )?
-    .run()
-    .await?;
-    ensure_success(&result)
 }
 
 // ---------------------------------------------------------------------------
@@ -774,15 +821,101 @@ pub async fn list_editorial_feedback(db: &D1Database, limit: u32) -> Result<Vec<
 
 #[derive(Deserialize)]
 struct StyleRuleRow {
+    id: i64,
     rule: String,
+    edition_type: String,
+    source: String,
+    active: i64,
+    created_at: String,
+}
+
+impl StyleRuleRow {
+    fn into_domain(self) -> Result<EditorialStyleRule> {
+        Ok(EditorialStyleRule {
+            id: self.id,
+            rule: self.rule,
+            edition_type: self.edition_type,
+            source: self.source,
+            active: self.active != 0,
+            created_at: parse_utc(&self.created_at)?,
+        })
+    }
+}
+
+pub async fn add_editorial_feedback(
+    db: &D1Database,
+    feedback_note: &str,
+    edition_type: &str,
+    now_utc: DateTime<Utc>,
+) -> Result<EditorialFeedback> {
+    let note = feedback_note.trim();
+    let values = vec![js(&edition_type)?, js(&note)?, js(&format_utc(now_utc))?];
+    let result = statement(
+        db,
+        "INSERT INTO editorial_feedback (edition_type, feedback_note, created_at) VALUES (?, ?, ?)",
+        &values,
+    )?
+    .run()
+    .await?;
+    ensure_success(&result)?;
+    let id = result
+        .meta()?
+        .and_then(|meta| meta.last_row_id)
+        .ok_or_else(|| worker::Error::from("feedback insert returned no row id".to_owned()))?;
+    Ok(EditorialFeedback {
+        id,
+        edition_type: edition_type.to_owned(),
+        feedback_note: note.to_owned(),
+        created_at: now_utc,
+    })
+}
+
+pub async fn add_style_rule(
+    db: &D1Database,
+    rule: &str,
+    edition_type: &str,
+    source: &str,
+    now_utc: DateTime<Utc>,
+) -> Result<EditorialStyleRule> {
+    let rule = rule.trim();
+    let values = vec![
+        js(&rule)?,
+        js(&edition_type)?,
+        js(&source)?,
+        js(&format_utc(now_utc))?,
+    ];
+    let result = statement(
+        db,
+        "INSERT INTO editorial_style_rules (rule, edition_type, source, active, created_at) \
+         VALUES (?, ?, ?, 1, ?)",
+        &values,
+    )?
+    .run()
+    .await?;
+    ensure_success(&result)?;
+    let id = result
+        .meta()?
+        .and_then(|meta| meta.last_row_id)
+        .ok_or_else(|| worker::Error::from("style rule insert returned no row id".to_owned()))?;
+    Ok(EditorialStyleRule {
+        id,
+        rule: rule.to_owned(),
+        edition_type: edition_type.to_owned(),
+        source: source.to_owned(),
+        active: true,
+        created_at: now_utc,
+    })
 }
 
 pub async fn list_style_rules(
     db: &D1Database,
     edition_type: Option<&str>,
     limit: u32,
-) -> Result<Vec<String>> {
-    let mut query = String::from("SELECT rule FROM editorial_style_rules WHERE active = 1");
+) -> Result<Vec<EditorialStyleRule>> {
+    let mut query = String::from(
+        "SELECT id, rule, edition_type, source, CAST(active AS INTEGER) AS active, created_at \
+         FROM editorial_style_rules WHERE active = 1",
+    );
     let mut params = Vec::new();
     if let Some(edition_type) = active_filter(edition_type) {
         query.push_str(" AND (edition_type = ? OR edition_type = 'ALL')");
@@ -792,11 +925,23 @@ pub async fn list_style_rules(
     params.push(js(&i64::from(limit))?);
     let result = statement(db, &query, &params)?.all().await?;
     ensure_success(&result)?;
-    Ok(result
+    result
         .results::<StyleRuleRow>()?
         .into_iter()
-        .map(|row| row.rule)
-        .collect())
+        .map(StyleRuleRow::into_domain)
+        .collect()
+}
+
+pub async fn deactivate_style_rule(db: &D1Database, rule_id: i64) -> Result<bool> {
+    let result = statement(
+        db,
+        "UPDATE editorial_style_rules SET active = 0 WHERE id = ?",
+        &[js(&rule_id)?],
+    )?
+    .run()
+    .await?;
+    ensure_success(&result)?;
+    Ok(rows_changed(&result) > 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -813,25 +958,6 @@ struct MarketSnapshotRow {
 struct CachedMarketPayload {
     #[serde(default)]
     quotes: Vec<Quote>,
-}
-
-pub async fn save_market_snapshot(
-    db: &D1Database,
-    payload: &serde_json::Value,
-    captured_at: DateTime<Utc>,
-) -> Result<()> {
-    let values = vec![
-        js(&format_utc(captured_at))?,
-        js(&serde_json::to_string(payload)?)?,
-    ];
-    let result = statement(
-        db,
-        "INSERT INTO market_snapshots (captured_at, payload_json) VALUES (?, ?)",
-        &values,
-    )?
-    .run()
-    .await?;
-    ensure_success(&result)
 }
 
 pub async fn latest_market_snapshot(

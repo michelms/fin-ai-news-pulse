@@ -45,6 +45,22 @@ enum Command {
         #[arg(long, default_value = "Morning Call", value_parser = ["Morning Call", "Closing Bell"])]
         edition: String,
     },
+    /// Run native ingestion, enrichment and optional editorial generation, then
+    /// POST the compact payload to a Cloudflare Worker.
+    Sync {
+        /// Cloudflare Worker base URL (for example from FIN_AI_WORKER_URL).
+        #[arg(long, value_name = "WORKER_URL")]
+        url: String,
+        /// Editorial edition: morning-call, closing-bell, auto, or none.
+        #[arg(long, default_value = "auto", value_parser = ["auto", "morning-call", "closing-bell", "none"])]
+        edition: String,
+        /// Environment variable holding the Worker SYNC_TOKEN bearer secret.
+        #[arg(long, default_value = "SYNC_TOKEN")]
+        token_env: String,
+        /// Print payload counts without POSTing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Validate settings, source configuration and SQLite migrations without
     /// starting the server.
     Check,
@@ -69,6 +85,12 @@ async fn main() -> Result<()> {
         Command::Serve { host, port } => serve(settings, sources, &host, port).await,
         Command::Ingest => ingest(&settings, &sources).await,
         Command::Editorial { edition } => editorial(&settings, &edition).await,
+        Command::Sync {
+            url,
+            edition,
+            token_env,
+            dry_run,
+        } => sync_command(&settings, &sources, &url, &edition, &token_env, dry_run).await,
         Command::Check => check(&settings, &sources, &sources_path).await,
     }
 }
@@ -162,6 +184,19 @@ async fn editorial(settings: &Settings, edition: &str) -> Result<()> {
     println!("provider: {}", generated.post.provider);
     println!("version: {}", generated.post.version.max(1));
     Ok(())
+}
+
+async fn sync_command(
+    settings: &Settings,
+    sources: &SourcesConfig,
+    url: &str,
+    edition: &str,
+    token_env: &str,
+    dry_run: bool,
+) -> Result<()> {
+    let edition =
+        fin_ai_news_pulse::sync::SyncEdition::parse(edition).context("invalid --edition value")?;
+    fin_ai_news_pulse::sync::run_sync(settings, sources, url, edition, token_env, dry_run).await
 }
 
 async fn check(
